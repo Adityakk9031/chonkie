@@ -81,11 +81,11 @@ class JinaEmbeddings(BaseEmbeddings):
         self.model = model
         self.task = task
         api_key = api_key or os.getenv("JINA_API_KEY")
-        api_keys = {"jinaai": api_key} if api_key else None
+        api_keys = {"jina": api_key, "jinaai": api_key} if api_key else None
 
         self._catsu = CatsuEmbeddings(
             model=model,
-            provider="jinaai",
+            provider="jina",
             api_keys=api_keys,
             max_retries=max_retries,
             batch_size=batch_size,
