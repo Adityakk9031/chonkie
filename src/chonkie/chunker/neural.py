@@ -52,6 +52,7 @@ class NeuralChunker(BaseChunker):
         model: Union[str, Any] = DEFAULT_MODEL,
         tokenizer: Optional[Union[str, Any]] = None,
         device_map: str = "auto",
+        chunk_size: int = 2048,
         min_characters_per_chunk: int = 10,
         stride: Optional[int] = None,
     ) -> None:
@@ -61,10 +62,16 @@ class NeuralChunker(BaseChunker):
           model: The model to use for the chunker.
           tokenizer: The tokenizer to use for the chunker.
           device_map: The device to use for the chunker.
+          chunk_size: Maximum number of tokens per chunk.
           min_characters_per_chunk: The minimum number of characters per chunk.
           stride: The stride to use for the chunker.
 
         """
+        if chunk_size <= 0:
+            raise ValueError("chunk_size must be greater than 0")
+        if min_characters_per_chunk <= 0:
+            raise ValueError("min_characters_per_chunk must be greater than 0")
+
         try:
             from transformers import (
                 AutoModelForTokenClassification,
@@ -132,6 +139,7 @@ class NeuralChunker(BaseChunker):
                     f"Failed to load model '{model_id}' for token-classification: {e}"
                 ) from e
         # Set the attributes
+        self.chunk_size = chunk_size
         self.min_characters_per_chunk = min_characters_per_chunk
 
         # Initialize the pipeline
@@ -156,51 +164,112 @@ class NeuralChunker(BaseChunker):
         return importutil.find_spec("transformers") is not None
 
     def _get_splits(self, response: list[dict[str, Any]], text: str) -> list[str]:
-        """Get the text splits from the model."""
+        """Get the text splits from the model predictions."""
+        if not text:
+            return []
+
         splits = []
         current_index = 0
         for sample in response:
-            splits.append(text[current_index : sample["end"]])
-            current_index = sample["end"]
+            end_index = sample["end"]
+            if end_index > current_index:
+                splits.append(text[current_index:end_index])
+                current_index = end_index
+
         if current_index < len(text):
             splits.append(text[current_index:])
+
         return splits
 
-    def _merge_close_spans(self, response: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Replace the split points that are too close to each other with the last span."""
+    def _merge_close_spans(
+        self,
+        response: list[dict[str, Any]],
+        text: Optional[str] = None,
+    ) -> list[dict[str, Any]]:
+        """Filter and merge split points to respect min_characters_per_chunk.
+
+        Args:
+            response: List of span dictionaries with 'start' and 'end' keys.
+            text: Optional original text being chunked, used to check boundaries against text length.
+
+        Returns:
+            Filtered list of span dictionaries.
+
+        """
         if not response:
             return []
 
-        merged_response = [response[0]]
-        for i in range(1, len(response)):
-            current_span = response[i]
-            last_merged_span = merged_response[-1]
+        text_len = len(text) if text is not None else None
+        merged_response: list[dict[str, Any]] = []
+        current_start = 0
 
-            if current_span["start"] - last_merged_span["end"] < self.min_characters_per_chunk:
-                # If the current span is too close to the last merged one,
-                # replace the last one with the current one.
-                merged_response[-1] = current_span
-            else:
-                # Otherwise, append the current span.
-                merged_response.append(current_span)
+        for span in response:
+            end_pos = span["end"]
+
+            # The chunk starting at current_start and ending at end_pos must have
+            # at least min_characters_per_chunk characters.
+            if end_pos - current_start < self.min_characters_per_chunk:
+                continue
+
+            # If text is provided, also ensure the remaining text after end_pos
+            # has at least min_characters_per_chunk characters.
+            if text_len is not None and (text_len - end_pos) < self.min_characters_per_chunk:
+                continue
+
+            merged_response.append(span)
+            current_start = end_pos
 
         return merged_response
 
     def _get_chunks_from_splits(self, splits: list[str]) -> list[Chunk]:
-        """Create a list of Chunks from the splits."""
-        chunks = []
+        """Create a list of Chunks from the splits, applying fallback splitting if chunk_size is exceeded."""
+        chunks: list[Chunk] = []
         current_index = 0
-        token_counts = self.tokenizer.count_tokens_batch(splits)
-        for split, token_count in zip(splits, token_counts):
-            chunks.append(
-                Chunk(
-                    text=split,
-                    start_index=current_index,
-                    end_index=current_index + len(split),
-                    token_count=token_count,
-                ),
-            )
-            current_index += len(split)
+
+        for split in splits:
+            if not split:
+                continue
+
+            tokens = self.tokenizer.encode(split)
+            token_count = len(tokens)
+
+            if token_count <= self.chunk_size:
+                chunks.append(
+                    Chunk(
+                        text=split,
+                        start_index=current_index,
+                        end_index=current_index + len(split),
+                        token_count=token_count,
+                    )
+                )
+                current_index += len(split)
+            else:
+                # Split the segment into smaller sub-chunks respecting chunk_size
+                token_groups = [
+                    tokens[i : i + self.chunk_size]
+                    for i in range(0, len(tokens), self.chunk_size)
+                ]
+                sub_texts = list(self.tokenizer.decode_batch(token_groups))
+
+                # If the last sub-chunk is smaller than min_characters_per_chunk, merge it with previous
+                if len(sub_texts) > 1 and len(sub_texts[-1]) < self.min_characters_per_chunk:
+                    sub_texts[-2] += sub_texts[-1]
+                    token_groups[-2].extend(token_groups[-1])
+                    sub_texts.pop()
+                    token_groups.pop()
+
+                for sub_text, token_group in zip(sub_texts, token_groups):
+                    sub_len = len(sub_text)
+                    chunks.append(
+                        Chunk(
+                            text=sub_text,
+                            start_index=current_index,
+                            end_index=current_index + sub_len,
+                            token_count=len(token_group),
+                        )
+                    )
+                    current_index += sub_len
+
         return chunks
 
     def chunk(self, text: str) -> list[Chunk]:
@@ -213,14 +282,33 @@ class NeuralChunker(BaseChunker):
           A list of chunks.
 
         """
+        if not text:
+            return []
+
         logger.debug(f"Starting neural chunking for text of length {len(text)}")
+
+        # If text is shorter than or equal to min_characters_per_chunk, return as single chunk
+        # (unless it exceeds chunk_size tokens)
+        if len(text) <= self.min_characters_per_chunk:
+            token_count = self.tokenizer.count_tokens(text)
+            if token_count <= self.chunk_size:
+                return [
+                    Chunk(
+                        text=text,
+                        start_index=0,
+                        end_index=len(text),
+                        token_count=token_count,
+                    )
+                ]
+            else:
+                return self._get_chunks_from_splits([text])
+
         # Get the spans
         spans = self.pipe(text)
         logger.debug(f"Model predicted {len(spans)} split points")
 
-        # Merge close spans, since the model sometimes predicts spans that are too close to each other
-        # and we want to ensure that we don't have chunks that are too small
-        merged_spans = self._merge_close_spans(spans)
+        # Merge close spans to ensure minimum chunk size
+        merged_spans = self._merge_close_spans(spans, text=text)
 
         # Get the splits from the merged spans
         splits = self._get_splits(merged_spans, text)
@@ -235,5 +323,6 @@ class NeuralChunker(BaseChunker):
         return (
             f"NeuralChunker(model={self.model},"
             f"tokenizer={self.tokenizer}, "
+            f"chunk_size={self.chunk_size}, "
             f"min_characters_per_chunk={self.min_characters_per_chunk})"
         )

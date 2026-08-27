@@ -96,6 +96,7 @@ class CatsuEmbeddings(BaseEmbeddings):
         # Store configuration
         self.model = model
         self.provider = provider
+        self._embed_provider = self._normalize_embed_provider(provider)
         self._batch_size = batch_size
         self._verbose = verbose
         if dimensions is not None and (type(dimensions) is not int or dimensions <= 0):
@@ -108,6 +109,14 @@ class CatsuEmbeddings(BaseEmbeddings):
         self._embed_kwargs: Dict[str, Any] = {
             key: value for key, value in kwargs.items() if value is not None
         }
+
+        # Normalize api_keys dictionary if provided
+        if api_keys is not None:
+            api_keys = dict(api_keys)
+            if "jinaai" in api_keys and "jina" not in api_keys:
+                api_keys["jina"] = api_keys["jinaai"]
+            elif "jina" in api_keys and "jinaai" not in api_keys:
+                api_keys["jinaai"] = api_keys["jina"]
 
         # Initialize Catsu client
         try:
@@ -136,10 +145,23 @@ class CatsuEmbeddings(BaseEmbeddings):
                 exc_info=True,
             )
 
+    @staticmethod
+    def _normalize_embed_provider(provider: Optional[str]) -> Optional[str]:
+        """Normalize provider alias for Catsu embed router."""
+        if not provider:
+            return provider
+        provider_lower = provider.lower()
+        if provider_lower in ("jinaai", "jina_ai", "jina-ai"):
+            return "jina"
+        return provider
+
     def _load_model_info(self) -> None:
         """Load model metadata from Catsu catalog."""
         try:
-            models = self.client.list_models(provider=self.provider)
+            catalog_provider = self.provider
+            if self.provider and self.provider.lower() in ("jina", "jinaai", "jina_ai", "jina-ai"):
+                catalog_provider = "jinaai"
+            models = self.client.list_models(provider=catalog_provider)
             for model_info in models:
                 if getattr(model_info, "name", None) == self.model:
                     self._model_info = model_info
@@ -172,7 +194,7 @@ class CatsuEmbeddings(BaseEmbeddings):
         response = self.client.embed(
             model=self.model,
             input=text,
-            provider=self.provider,
+            provider=self._embed_provider,
             dimensions=self._dimension,
             **self._embed_kwargs,
         )
@@ -210,7 +232,7 @@ class CatsuEmbeddings(BaseEmbeddings):
                 response = self.client.embed(
                     model=self.model,
                     input=batch,
-                    provider=self.provider,
+                    provider=self._embed_provider,
                     dimensions=self._dimension,
                     **self._embed_kwargs,
                 )
@@ -251,7 +273,7 @@ class CatsuEmbeddings(BaseEmbeddings):
         response = await self.client.aembed(
             model=self.model,
             input=text,
-            provider=self.provider,
+            provider=self._embed_provider,
             dimensions=self._dimension,
             **self._embed_kwargs,
         )
@@ -279,7 +301,7 @@ class CatsuEmbeddings(BaseEmbeddings):
             response = await self.client.aembed(
                 model=self.model,
                 input=batch,
-                provider=self.provider,
+                provider=self._embed_provider,
                 dimensions=self._dimension,
                 **self._embed_kwargs,
             )
@@ -334,7 +356,7 @@ class CatsuEmbeddings(BaseEmbeddings):
         return CatsuTokenizerWrapper(
             client=self.client,
             model=self.model,
-            provider=self.provider,
+            provider=self._embed_provider,
         )
 
     @classmethod

@@ -247,6 +247,7 @@ EmbeddingsRegistry.register_model("embed-multilingual-v2.0", CohereEmbeddings)
 
 # Register Jina embeddings
 EmbeddingsRegistry.register_provider("jina", JinaEmbeddings)
+EmbeddingsRegistry.register_provider("jinaai", JinaEmbeddings)
 EmbeddingsRegistry.register_pattern(r"^jina|^jinaai", JinaEmbeddings)
 EmbeddingsRegistry.register_model("jina-embeddings-v3", JinaEmbeddings)
 EmbeddingsRegistry.register_model("jina-embeddings-v2-base-en", JinaEmbeddings)
