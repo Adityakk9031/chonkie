@@ -153,20 +153,33 @@ class TestNeuralChunkerInternalMethods:
     def test_merge_close_spans_basic(self, neural_chunker):
         """Test _merge_close_spans method."""
         # Set min_characters_per_chunk for testing
-        neural_chunker.min_characters_per_chunk = 5
+        neural_chunker.min_characters_per_chunk = 10
 
         response = [
-            {"start": 0, "end": 10},
-            {"start": 12, "end": 20},  # Too close (gap of 2 < 5)
-            {"start": 30, "end": 40},  # Far enough (gap of 10 >= 5)
+            {"start": 0, "end": 4},  # Too small (4 < 10) -> filtered
+            {"start": 10, "end": 15},  # Valid (15 >= 10)
+            {"start": 16, "end": 20},  # Too close to 15 (20 - 15 = 5 < 10) -> filtered
+            {"start": 25, "end": 35},  # Valid (35 - 15 = 20 >= 10)
         ]
 
         merged = neural_chunker._merge_close_spans(response)
 
         expected = [
-            {"start": 12, "end": 20},  # Replaced the first span
-            {"start": 30, "end": 40},
+            {"start": 10, "end": 15},
+            {"start": 25, "end": 35},
         ]
+        assert merged == expected
+
+    def test_merge_close_spans_with_text_remainder(self, neural_chunker):
+        """Test _merge_close_spans respects remainder boundary to text end."""
+        neural_chunker.min_characters_per_chunk = 10
+        response = [
+            {"start": 0, "end": 15},
+            {"start": 20, "end": 45},  # 50 - 45 = 5 < 10 -> remainder too small
+        ]
+        text = "x" * 50
+        merged = neural_chunker._merge_close_spans(response, text=text)
+        expected = [{"start": 0, "end": 15}]
         assert merged == expected
 
     def test_merge_close_spans_empty(self, neural_chunker):
@@ -397,3 +410,80 @@ class TestNeuralChunkerBehavior:
                 current_chunk = result[i]
                 next_chunk = result[i + 1]
                 assert current_chunk.end_index == next_chunk.start_index
+
+
+class TestNeuralChunkerMinCharactersPerChunkBug641:
+    """Tests specifically targeting Issue #641: min_characters_per_chunk respect."""
+
+    class MockCharacterTokenizer:
+        """Mock tokenizer counting 1 token per character."""
+
+        def count_tokens(self, text: str) -> int:
+            return len(text)
+
+        def count_tokens_batch(self, texts: list[str]) -> list[int]:
+            return [len(t) for t in texts]
+
+        def encode(self, text: str) -> list[int]:
+            return list(range(len(text)))
+
+        def decode_batch(self, token_groups: list[list[int]]) -> list[str]:
+            return ["x" * len(g) for g in token_groups]
+
+    def test_issue_641_reproduction(self):
+        """Test reproduction from issue #641: small first span and small final remainder."""
+        chunker = NeuralChunker.__new__(NeuralChunker)
+        chunker.min_characters_per_chunk = 10
+        chunker._tokenizer = self.MockCharacterTokenizer()
+        chunker.pipe = lambda text: [
+            {"start": 0, "end": 3},
+            {"start": 20, "end": 25},
+        ]
+        text = "x" * 30
+        chunks = chunker.chunk(text)
+
+        # All returned chunks must have at least min_characters_per_chunk characters
+        for chunk in chunks:
+            assert len(chunk.text) >= 10
+        assert "".join(c.text for c in chunks) == text
+
+    def test_short_input_smaller_than_min_characters(self):
+        """Test text shorter than min_characters_per_chunk returns single chunk."""
+        chunker = NeuralChunker.__new__(NeuralChunker)
+        chunker.min_characters_per_chunk = 10
+        chunker._tokenizer = self.MockCharacterTokenizer()
+        chunker.pipe = lambda text: []
+        text = "short"
+        chunks = chunker.chunk(text)
+
+        assert len(chunks) == 1
+        assert chunks[0].text == "short"
+        assert chunks[0].start_index == 0
+        assert chunks[0].end_index == 5
+
+    def test_empty_input(self):
+        """Test empty text returns empty list."""
+        chunker = NeuralChunker.__new__(NeuralChunker)
+        chunker.min_characters_per_chunk = 10
+        chunker._tokenizer = self.MockCharacterTokenizer()
+        chunker.pipe = lambda text: []
+        chunks = chunker.chunk("")
+        assert chunks == []
+
+    def test_boundary_gap_calculation(self):
+        """Test that chunks between spans respect min_characters_per_chunk."""
+        chunker = NeuralChunker.__new__(NeuralChunker)
+        chunker.min_characters_per_chunk = 10
+        chunker._tokenizer = self.MockCharacterTokenizer()
+        chunker.pipe = lambda text: [
+            {"start": 0, "end": 15},
+            {"start": 20, "end": 22},  # 22 - 15 = 7 < 10 -> too close
+            {"start": 30, "end": 35},  # 35 - 15 = 20 >= 10, remainder 50 - 35 = 15 >= 10 -> valid
+        ]
+        text = "x" * 50
+        chunks = chunker.chunk(text)
+
+        chunk_lengths = [len(c.text) for c in chunks]
+        assert chunk_lengths == [15, 20, 15]
+        assert all(l >= 10 for l in chunk_lengths)
+        assert "".join(c.text for c in chunks) == text

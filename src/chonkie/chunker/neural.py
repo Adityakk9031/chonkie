@@ -65,6 +65,9 @@ class NeuralChunker(BaseChunker):
           stride: The stride to use for the chunker.
 
         """
+        if min_characters_per_chunk <= 0:
+            raise ValueError("min_characters_per_chunk must be greater than 0")
+
         try:
             from transformers import (
                 AutoModelForTokenClassification,
@@ -157,32 +160,59 @@ class NeuralChunker(BaseChunker):
 
     def _get_splits(self, response: list[dict[str, Any]], text: str) -> list[str]:
         """Get the text splits from the model."""
+        if not text:
+            return []
+
         splits = []
         current_index = 0
         for sample in response:
-            splits.append(text[current_index : sample["end"]])
-            current_index = sample["end"]
+            end_index = sample["end"]
+            if end_index > current_index:
+                splits.append(text[current_index:end_index])
+                current_index = end_index
+
         if current_index < len(text):
             splits.append(text[current_index:])
+
         return splits
 
-    def _merge_close_spans(self, response: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Replace the split points that are too close to each other with the last span."""
+    def _merge_close_spans(
+        self,
+        response: list[dict[str, Any]],
+        text: Optional[str] = None,
+    ) -> list[dict[str, Any]]:
+        """Filter and merge split points to respect min_characters_per_chunk.
+
+        Args:
+            response: List of span dictionaries with 'start' and 'end' keys.
+            text: Optional original text being chunked, used to check boundaries against text length.
+
+        Returns:
+            Filtered list of span dictionaries.
+
+        """
         if not response:
             return []
 
-        merged_response = [response[0]]
-        for i in range(1, len(response)):
-            current_span = response[i]
-            last_merged_span = merged_response[-1]
+        text_len = len(text) if text is not None else None
+        merged_response: list[dict[str, Any]] = []
+        current_start = 0
 
-            if current_span["start"] - last_merged_span["end"] < self.min_characters_per_chunk:
-                # If the current span is too close to the last merged one,
-                # replace the last one with the current one.
-                merged_response[-1] = current_span
-            else:
-                # Otherwise, append the current span.
-                merged_response.append(current_span)
+        for span in response:
+            end_pos = span["end"]
+
+            # The chunk starting at current_start and ending at end_pos must have
+            # at least min_characters_per_chunk characters.
+            if end_pos - current_start < self.min_characters_per_chunk:
+                continue
+
+            # If text is provided, also ensure the remaining text after end_pos
+            # has at least min_characters_per_chunk characters.
+            if text_len is not None and (text_len - end_pos) < self.min_characters_per_chunk:
+                continue
+
+            merged_response.append(span)
+            current_start = end_pos
 
         return merged_response
 
@@ -213,14 +243,29 @@ class NeuralChunker(BaseChunker):
           A list of chunks.
 
         """
+        if not text:
+            return []
+
         logger.debug(f"Starting neural chunking for text of length {len(text)}")
+
+        # If text is shorter than or equal to min_characters_per_chunk, return as single chunk
+        if len(text) <= self.min_characters_per_chunk:
+            return [
+                Chunk(
+                    text=text,
+                    start_index=0,
+                    end_index=len(text),
+                    token_count=self.tokenizer.count_tokens(text),
+                )
+            ]
+
         # Get the spans
         spans = self.pipe(text)
         logger.debug(f"Model predicted {len(spans)} split points")
 
         # Merge close spans, since the model sometimes predicts spans that are too close to each other
         # and we want to ensure that we don't have chunks that are too small
-        merged_spans = self._merge_close_spans(spans)
+        merged_spans = self._merge_close_spans(spans, text=text)
 
         # Get the splits from the merged spans
         splits = self._get_splits(merged_spans, text)
