@@ -397,3 +397,59 @@ class TestNeuralChunkerBehavior:
                 current_chunk = result[i]
                 next_chunk = result[i + 1]
                 assert current_chunk.end_index == next_chunk.start_index
+
+
+class TestNeuralChunkerChunkSizeBug640:
+    """Tests specifically targeting Issue #640: maximum chunk_size limit and fallback splitting."""
+
+    class MockCharacterTokenizer:
+        """Mock tokenizer counting 1 token per character."""
+
+        def count_tokens(self, text: str) -> int:
+            return len(text)
+
+        def count_tokens_batch(self, texts: list[str]) -> list[int]:
+            return [len(t) for t in texts]
+
+        def encode(self, text: str) -> list[int]:
+            return list(range(len(text)))
+
+        def decode_batch(self, token_groups: list[list[int]]) -> list[str]:
+            return ["x" * len(g) for g in token_groups]
+
+    def test_issue_640_reproduction_no_split_points(self):
+        """Test reproduction from issue #640: 100k chars with no model split points."""
+        chunker = NeuralChunker.__new__(NeuralChunker)
+        chunker.chunk_size = 2048
+        chunker.min_characters_per_chunk = 10
+        chunker._tokenizer = self.MockCharacterTokenizer()
+        chunker.pipe = lambda text: []
+        text = "x" * 100_000
+        chunks = chunker.chunk(text)
+
+        assert len(chunks) > 1
+        assert all(chunk.token_count <= 2048 for chunk in chunks)
+        assert all(len(chunk.text) >= 10 for chunk in chunks)
+        assert "".join(c.text for c in chunks) == text
+
+    def test_fallback_splitting_with_sparse_split_points(self):
+        """Test fallback splitting when split points leave chunks larger than chunk_size."""
+        chunker = NeuralChunker.__new__(NeuralChunker)
+        chunker.chunk_size = 100
+        chunker.min_characters_per_chunk = 10
+        chunker._tokenizer = self.MockCharacterTokenizer()
+        chunker.pipe = lambda text: [
+            {"start": 0, "end": 250},
+        ]
+        text = "x" * 500
+        chunks = chunker.chunk(text)
+
+        assert len(chunks) >= 5
+        assert all(chunk.token_count <= 100 for chunk in chunks)
+        assert all(len(chunk.text) >= 10 for chunk in chunks)
+        assert "".join(c.text for c in chunks) == text
+
+        # Verify contiguous indices
+        for i in range(len(chunks) - 1):
+            assert chunks[i].end_index == chunks[i + 1].start_index
+
